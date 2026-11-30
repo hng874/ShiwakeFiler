@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ShiwakeFiler（シワケファイラー） v1.2 — 動画・画像・PSD・PDFプレビュー付き2ペインファイラー
+ShiwakeFiler（シワケファイラー） v1.3 — 動画・画像・PSD・PDFプレビュー付き2ペインファイラー
   [ペインA] [ペインB] [プレビュー]   ※アクティブなペインの選択がプレビューされる
 
   移動
@@ -11,7 +11,8 @@ ShiwakeFiler（シワケファイラー） v1.2 — 動画・画像・PSD・PDF�
     Space : マーク（次の行へ）   Ctrl+A : 全マーク/全解除
     M : 反対ペインへ移動    C : 反対ペインへコピー
     K : フォルダ作成        D / Delete : ごみ箱へ
-    L : ドライブ変更        R / F2 : リネーム
+    L : お気に入り/ドライブ  R / F2 : リネーム
+      （Lのメニューで「このフォルダをお気に入りに追加」。1〜9 / ドライブ文字キーで即移動）
     O : 反対ペインを同じフォルダにする
   一覧の先頭には常に「デスクトップ」へのショートカット
   プレビュー
@@ -760,7 +761,7 @@ class MainWindow(QMainWindow):
         self.chk_mute = QCheckBox("ミュート")
         self.chk_mute.toggled.connect(self.audio.setMuted)
         top = QHBoxLayout()
-        top.addWidget(QLabel("Space:マーク  M:移動  C:コピー  K:フォルダ作成  D:削除  L:ドライブ  R:リネーム  "
+        top.addWidget(QLabel("Space:マーク  M:移動  C:コピー  K:フォルダ作成  D:削除  L:お気に入り/ドライブ  R:リネーム  "
                              "←→:ペイン切替  P:再生/停止  Ctrl+←→:シーク"))
         top.addStretch(1)
         for w in (self.chk_video_only, self.chk_hidden, self.chk_auto, self.chk_mute):
@@ -907,20 +908,78 @@ class MainWindow(QMainWindow):
         elif p.is_file():
             self.active.navigate(p.parent, select_name=p.name)
 
+    # ---------- お気に入り
+    def favorites(self) -> list:
+        v = self.settings.value("favorites", [])
+        if isinstance(v, str):          # 1件だけだと文字列で返ることがある
+            v = [v] if v else []
+        return [str(x) for x in (v or [])]
+
+    def set_favorites(self, favs: list):
+        self.settings.setValue("favorites", list(favs))
+
     def drive_menu(self):
+        """L：お気に入り（上）＋ドライブ一覧（下）"""
         pane = self.active
         menu = QMenu(self)
+        favs = self.favorites()
+        cur = str(pane.folder) if pane.folder else None
+
+        if favs:
+            sec = menu.addSection("お気に入り")
+            for i, f in enumerate(favs):
+                fp = Path(f)
+                name = fp.name or f
+                acc = f"&{i + 1}  " if i < 9 else "    "
+                act = menu.addAction(self.ic_dir, f"{acc}{name}　—　{f}")
+                act.setData(("go", f))
+                if not fp.is_dir():
+                    act.setText(f"{acc}{name}　（見つかりません）　{f}")
+                    act.setEnabled(False)
+        else:
+            act = menu.addAction("（お気に入りはまだありません）")
+            act.setEnabled(False)
+
+        menu.addSection("ドライブ")
         for d in QDir.drives():
             p = d.absoluteFilePath()
-            act = menu.addAction(self.ic_drive, p)
-            act.setData(p)
+            label = p.replace("/", "\\") if len(p) <= 3 and p[1:2] == ":" else p
+            act = menu.addAction(self.ic_drive, f"&{label}" if p[1:2] == ":" else label)
+            act.setData(("go", p))
+        menu.addAction(self.ic_drive, "PC（ドライブ一覧）").setData(("go", ""))
+
         menu.addSeparator()
-        menu.addAction("PC（ドライブ一覧）").setData("")
-        pos = pane.tree.mapToGlobal(QPoint(30, 30))
-        act = menu.exec(pos)
-        if act is not None:
-            d = act.data()
-            pane.navigate(Path(d) if d else None)
+        if cur and cur not in favs:
+            menu.addAction("★ このフォルダをお気に入りに追加").setData(("add", cur))
+        elif cur in favs:
+            menu.addAction("☆ このフォルダをお気に入りから外す").setData(("del", cur))
+        if favs:
+            sub = menu.addMenu("お気に入りの整理")
+            for i, f in enumerate(favs):
+                row = sub.addMenu(Path(f).name or f)
+                if i > 0:
+                    row.addAction("↑ 上へ").setData(("up", f))
+                if i < len(favs) - 1:
+                    row.addAction("↓ 下へ").setData(("down", f))
+                row.addAction("× 外す").setData(("del", f))
+
+        act = menu.exec(pane.tree.mapToGlobal(QPoint(30, 30)))
+        if act is None or act.data() is None:
+            return
+        op, f = act.data()
+        if op == "go":
+            pane.navigate(Path(f) if f else None)
+        elif op == "add":
+            self.set_favorites(favs + [f])
+            self.statusBar().showMessage(f"お気に入りに追加: {f}", 4000)
+        elif op == "del":
+            self.set_favorites([x for x in favs if x != f])
+            self.statusBar().showMessage(f"お気に入りから外しました: {f}", 4000)
+        elif op in ("up", "down"):
+            i = favs.index(f)
+            j = i - 1 if op == "up" else i + 1
+            favs[i], favs[j] = favs[j], favs[i]
+            self.set_favorites(favs)
 
     # ================= 選択・再生 =================
     def clear_preview(self):
@@ -1044,6 +1103,11 @@ class MainWindow(QMainWindow):
         self.lbl_ext.setText(path.suffix)
         self.lbl_info.setText(f"{fmt_size(item.size)}   {path}")
         if item.kind == K_VIDEO:
+            # PDF・画像・PSD表示の後始末をしてから動画表示に戻す
+            self.stop_psd()
+            self.pdf.close()
+            self.image_view.clear_image()
+            self.show_video_ui(True)
             self.player.setSource(QUrl.fromLocalFile(str(path)))
             if self.chk_auto.isChecked():
                 self.player.play()
