@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ShiwakeFiler（シワケファイラー） v1.3 — 動画・画像・PSD・PDFプレビュー付き2ペインファイラー
+ShiwakeFiler（シワケファイラー） v1.4 — 動画・画像・PSD・PDFプレビュー付き2ペインファイラー
   [ペインA] [ペインB] [プレビュー]   ※アクティブなペインの選択がプレビューされる
 
   移動
@@ -14,6 +14,7 @@ ShiwakeFiler（シワケファイラー） v1.3 — 動画・画像・PSD・PDF�
     L : お気に入り/ドライブ  R / F2 : リネーム
       （Lのメニューで「このフォルダをお気に入りに追加」。1〜9 / ドライブ文字キーで即移動）
     O : 反対ペインを同じフォルダにする
+    E : 動画をShiwakeCutterで開く（範囲カット・分割）
   一覧の先頭には常に「デスクトップ」へのショートカット
   プレビュー
     P : 再生/一時停止    Ctrl+← → : 5秒移動（Ctrl+Shift で1秒）／PDFはページ送り
@@ -139,6 +140,24 @@ class ClickSlider(QSlider):
         super().mousePressEvent(e)
 
 
+def is_locked_error(e) -> bool:
+    """別のプロセスが使用中（WinError 32）かどうか"""
+    return getattr(e, "winerror", None) in (32, 33) or "WinError 32" in str(e)
+
+
+def retry_locked(fn, *args, tries=30, wait=0.1, pump=False):
+    """ファイルがまだ掴まれていたら少し待ってやり直す（再生エンジンが離すのは少し遅れる）"""
+    for i in range(tries):
+        try:
+            return fn(*args)
+        except OSError as e:
+            if not is_locked_error(e) or i == tries - 1:
+                raise
+        if pump:
+            QApplication.processEvents()
+        time.sleep(wait)
+
+
 class Cancelled(Exception):
     pass
 
@@ -197,16 +216,16 @@ class FileOpWorker(QThread):
                 if self.mode == "move":
                     if not dst.exists():
                         try:
-                            os.rename(src, dst)          # 同一ドライブなら一瞬
+                            retry_locked(os.rename, src, dst, tries=10)   # 同一ドライブなら一瞬
                             self.copied += sizes[src]
                             continue
                         except OSError:
                             pass                          # 別ドライブ → コピー＋削除
                     self._copy_any(src, dst)
                     if src.is_dir() and not src.is_symlink():
-                        shutil.rmtree(src)
+                        retry_locked(shutil.rmtree, src)
                     else:
-                        os.remove(src)
+                        retry_locked(os.remove, src)
                 else:
                     self._copy_any(src, dst)
             except Cancelled:
@@ -722,6 +741,7 @@ class MainWindow(QMainWindow):
         self.gen = 0
         self.worker: ThumbWorker | None = None
         self.op_worker: FileOpWorker | None = None
+        self.cutters: list = []
         self.thumb_cache: dict[str, list] = {}
         self.active = None
 
@@ -761,7 +781,7 @@ class MainWindow(QMainWindow):
         self.chk_mute = QCheckBox("ミュート")
         self.chk_mute.toggled.connect(self.audio.setMuted)
         top = QHBoxLayout()
-        top.addWidget(QLabel("Space:マーク  M:移動  C:コピー  K:フォルダ作成  D:削除  L:お気に入り/ドライブ  R:リネーム  "
+        top.addWidget(QLabel("Space:マーク  M:移動  C:コピー  K:フォルダ作成  D:削除  L:お気に入り/ドライブ  R:リネーム  E:カット  "
                              "←→:ペイン切替  P:再生/停止  Ctrl+←→:シーク"))
         top.addStretch(1)
         for w in (self.chk_video_only, self.chk_hidden, self.chk_auto, self.chk_mute):
@@ -1143,7 +1163,11 @@ class MainWindow(QMainWindow):
         self.pdf.close()
         self.image_view.clear_image()
         self.current = None
-        QApplication.processEvents()
+        # 再生エンジンがファイルを閉じるのは少し遅れるので、ほんの少し待つ
+        t_end = time.monotonic() + 0.3
+        while time.monotonic() < t_end:
+            QApplication.processEvents()
+            time.sleep(0.02)
 
     def toggle_play(self):
         if self.current_kind != K_VIDEO:
@@ -1233,6 +1257,25 @@ class MainWindow(QMainWindow):
             self.player.setPosition(int(sec * 1000))
 
 
+    # ================= カッター連携 =================
+    def open_cutter(self):
+        it = self.active.current_item()
+        if it is None or it.kind != K_VIDEO:
+            self.statusBar().showMessage("Eキーは動画を選んだときに使えます", 4000)
+            return
+        try:
+            from shiwake_cutter import CutterWindow
+        except Exception as e:
+            QMessageBox.warning(self, "ShiwakeCutter", f"カッターを開けません:\n{e}")
+            return
+        self.player.pause()
+        win = CutterWindow(str(it.path))
+        win.setAttribute(Qt.WA_DeleteOnClose)
+        win.exported.connect(lambda _paths: self.reload_all())
+        self.cutters.append(win)
+        win.destroyed.connect(lambda *_a, w=win: self.cutters.remove(w) if w in self.cutters else None)
+        win.show()
+
     # ================= ファイル操作 =================
     def focus_rename(self):
         if self.current:
@@ -1261,7 +1304,7 @@ class MainWindow(QMainWindow):
         pos = self.player.position()
         self.release_file()
         try:
-            os.rename(old, new_path)
+            retry_locked(os.rename, old, new_path, pump=True)
         except OSError as e:
             QMessageBox.critical(self, "リネーム失敗", str(e))
             self.reload_all()
@@ -1315,7 +1358,7 @@ class MainWindow(QMainWindow):
         errors = []
         for t in targets:
             try:
-                send2trash(str(t))
+                retry_locked(send2trash, str(t), pump=True)
             except Exception as e:
                 errors.append(f"{t.name}: {e}")
             self.thumb_cache.pop(str(t), None)
@@ -1475,6 +1518,9 @@ class MainWindow(QMainWindow):
         if k == Qt.Key_O:
             self.other(pane).navigate(pane.folder)
             return True
+        if k == Qt.Key_E:
+            self.open_cutter()
+            return True
         if k == Qt.Key_Backspace:
             pane.go_up()
             return True
@@ -1494,6 +1540,12 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    if "--cutter" in sys.argv:            # ShiwakeFiler.exe --cutter [動画] でカッターだけ起動
+        from shiwake_cutter import CutterWindow
+        args = [x for x in sys.argv[1:] if x != "--cutter"]
+        cw = CutterWindow(args[0] if args else None)
+        cw.show()
+        sys.exit(app.exec())
     w = MainWindow()
     w.show()
     for p in w.panes:
