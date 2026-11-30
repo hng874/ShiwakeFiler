@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ShiwakeFiler（シワケファイラー） v1.4 — 動画・画像・PSD・PDFプレビュー付き2ペインファイラー
+ShiwakeFiler（シワケファイラー） v1.6 — 動画・画像・PSD・PDFプレビュー付き2ペインファイラー
   [ペインA] [ペインB] [プレビュー]   ※アクティブなペインの選択がプレビューされる
 
   移動
@@ -15,6 +15,9 @@ ShiwakeFiler（シワケファイラー） v1.4 — 動画・画像・PSD・PDF�
       （Lのメニューで「このフォルダをお気に入りに追加」。1〜9 / ドライブ文字キーで即移動）
     O : 反対ペインを同じフォルダにする
     E : 動画をShiwakeCutterで開く（範囲カット・分割）
+  表示
+    Ctrl+, : 表示設定（文字の大きさ・フォント・サムネイル）
+    Ctrl++ / Ctrl+- / Ctrl+0 : 文字を大きく / 小さく / 元に戻す
   一覧の先頭には常に「デスクトップ」へのショートカット
   プレビュー
     P : 再生/一時停止    Ctrl+← → : 5秒移動（Ctrl+Shift で1秒）／PDFはページ送り
@@ -29,7 +32,7 @@ from pathlib import Path
 import av
 from PySide6.QtCore import (Qt, QUrl, QThread, Signal, QSize, QEvent, QSettings, QDir, QPoint,
                             QStandardPaths, QTimer)
-from PySide6.QtGui import (QImage, QPixmap, QIcon, QShortcut, QKeySequence, QColor, QBrush, QFont,
+from PySide6.QtGui import (QImage, QPixmap, QIcon, QShortcut, QKeySequence, QColor, QBrush, QFont, QFontMetrics,
                            QImageReader, QImageIOHandler, QMovie)
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QListWidget, QListWidgetItem, QSplitter,
@@ -37,6 +40,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QCheckBox, QListView, QAbstractItemView,
     QTreeWidget, QTreeWidgetItem, QFileIconProvider, QStyle, QToolButton, QHeaderView,
     QInputDialog, QMenu, QProgressDialog, QStyleOptionSlider, QStackedWidget,
+    QDialog, QFormLayout, QSpinBox, QFontComboBox, QComboBox, QDialogButtonBox,
 )
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -138,6 +142,94 @@ class ClickSlider(QSlider):
                 self.setValue(v)
                 self.sliderMoved.emit(v)
         super().mousePressEvent(e)
+
+
+# ------------------------------------------------------------------ 表示設定
+THUMB_SIZES = {"小": 120, "中": 160, "大": 220, "特大": 300}
+DEFAULT_FONT = None      # 起動時のOS標準フォント（「元に戻す」用）
+
+
+def ui_settings():
+    return QSettings("ShiwakeFiler", "ShiwakeFiler")
+
+
+def apply_ui_font(app=None):
+    """保存された文字の大きさ・フォントをアプリ全体に反映"""
+    global DEFAULT_FONT
+    app = app or QApplication.instance()
+    if DEFAULT_FONT is None:
+        DEFAULT_FONT = QFont(app.font())
+    st = ui_settings()
+    f = QFont(DEFAULT_FONT)
+    fam = st.value("ui_font_family", "")
+    if fam:
+        f.setFamily(str(fam))
+    size = st.value("ui_font_size", 0)
+    try:
+        size = float(size)
+    except (TypeError, ValueError):
+        size = 0
+    if size > 0:
+        f.setPointSizeF(size)
+    app.setFont(f)
+    # スタイルシートを使っている部品は自動で追従しないので、直接指定する
+    for wdg in app.allWidgets():
+        wdg.setFont(f)
+    return f
+
+
+class UiSettingsDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("表示設定")
+        st = ui_settings()
+        cur = QApplication.instance().font()
+        self.font_box = QFontComboBox()
+        self.font_box.setCurrentFont(cur)
+        self.size_box = QSpinBox()
+        self.size_box.setRange(7, 32)
+        self.size_box.setSuffix(" pt")
+        self.size_box.setValue(round(cur.pointSizeF()))
+        self.thumb_box = QComboBox()
+        self.thumb_box.addItems(list(THUMB_SIZES))
+        self.thumb_box.setCurrentText(str(st.value("ui_thumb_size", "中")))
+        self.sample = QLabel("サンプル：動画プレビュー付き2ペインファイラー ABC 123")
+        self.sample.setMinimumHeight(48)
+        self.font_box.currentFontChanged.connect(self.update_sample)
+        self.size_box.valueChanged.connect(self.update_sample)
+        form = QFormLayout()
+        form.addRow("フォント", self.font_box)
+        form.addRow("文字の大きさ", self.size_box)
+        form.addRow("サムネイルの大きさ", self.thumb_box)
+        form.addRow(self.sample)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        bb.button(QDialogButtonBox.RestoreDefaults).setText("初期値に戻す")
+        bb.button(QDialogButtonBox.RestoreDefaults).clicked.connect(self.restore)
+        v = QVBoxLayout(self)
+        v.addLayout(form)
+        v.addWidget(bb)
+        self.update_sample()
+
+    def update_sample(self, *_):
+        f = QFont(self.font_box.currentFont())
+        f.setPointSize(self.size_box.value())
+        self.sample.setFont(f)
+
+    def restore(self):
+        base = DEFAULT_FONT or QApplication.instance().font()
+        self.font_box.setCurrentFont(base)
+        self.size_box.setValue(round(base.pointSizeF()))
+        self.thumb_box.setCurrentText("中")
+
+    def save(self):
+        st = ui_settings()
+        base = DEFAULT_FONT or QApplication.instance().font()
+        fam = self.font_box.currentFont().family()
+        st.setValue("ui_font_family", "" if fam == base.family() else fam)
+        st.setValue("ui_font_size", self.size_box.value())
+        st.setValue("ui_thumb_size", self.thumb_box.currentText())
 
 
 def is_locked_error(e) -> bool:
@@ -373,9 +465,18 @@ class FilePane(QWidget):
         self.tree.sortByColumn(0, Qt.AscendingOrder)
         self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
         hdr = self.tree.header()
-        hdr.setSectionResizeMode(0, QHeaderView.Stretch)
-        for c in (1, 2, 3):
-            hdr.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        # 列の幅はドラッグで自由に変えられる（境目のダブルクリックで中身に合わせる）
+        hdr.setSectionResizeMode(QHeaderView.Interactive)
+        hdr.setStretchLastSection(True)
+        hdr.setSectionsMovable(True)
+        hdr.setContextMenuPolicy(Qt.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self.header_menu)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tree.setTextElideMode(Qt.ElideMiddle)     # 長い名前は真ん中を省略（拡張子が見える）
+        state = win.settings.value(f"header_{key}")
+        self._header_restored = bool(state) and hdr.restoreState(state)
+        hdr.sectionResized.connect(self.save_header)
+        hdr.sectionMoved.connect(self.save_header)
         self.tree.currentItemChanged.connect(lambda cur, _p: self.currentChanged.emit(self, cur))
         self.tree.itemActivated.connect(lambda it, _c: win.on_activate(self, it))
         self.tree.installEventFilter(win)
@@ -393,6 +494,40 @@ class FilePane(QWidget):
         self.tree.setStyleSheet(
             "QTreeWidget { border: 2px solid #3a8ee6; }" if on else
             "QTreeWidget { border: 2px solid transparent; }")
+
+    # ---- 列
+    def save_header(self, *_):
+        self.win.settings.setValue(f"header_{self.key}", self.tree.header().saveState())
+
+    def fit_columns(self):
+        """サイズ・更新日時・種類を中身に合わせ、残りを名前に回す"""
+        t, hdr = self.tree, self.tree.header()
+        others = 0
+        pad = self.fontMetrics().height()
+        for c in (1, 2, 3):
+            if not hdr.isSectionHidden(c):
+                wc = max(t.sizeHintForColumn(c), hdr.sectionSizeHint(c)) + pad // 2
+                hdr.resizeSection(c, wc)
+                others += wc
+        hdr.resizeSection(0, max(pad * 8, t.viewport().width() - others - 2))
+        self.save_header()
+
+    def header_menu(self, pos):
+        hdr = self.tree.header()
+        menu = QMenu(self)
+        for c, name in ((1, "サイズ"), (2, "更新日時"), (3, "種類")):
+            act = menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(not hdr.isSectionHidden(c))
+            act.setData(c)
+        menu.addSeparator()
+        fit = menu.addAction("列の幅を自動調整")
+        act = menu.exec(hdr.mapToGlobal(pos))
+        if act is fit:
+            self.fit_columns()
+        elif act is not None and act.data() is not None:
+            hdr.setSectionHidden(act.data(), not act.isChecked())
+            self.fit_columns()
 
     def current_item(self):
         return self.tree.currentItem()
@@ -781,12 +916,19 @@ class MainWindow(QMainWindow):
         self.chk_mute = QCheckBox("ミュート")
         self.chk_mute.toggled.connect(self.audio.setMuted)
         top = QHBoxLayout()
-        top.addWidget(QLabel("Space:マーク  M:移動  C:コピー  K:フォルダ作成  D:削除  L:お気に入り/ドライブ  R:リネーム  E:カット  "
-                             "←→:ペイン切替  P:再生/停止  Ctrl+←→:シーク"))
-        top.addStretch(1)
+        help_lbl = QLabel("Space:マーク  M:移動  C:コピー  K:フォルダ作成  D:削除  L:お気に入り/ドライブ  R:リネーム  E:カット  "
+                          "←→:ペイン切替  P:再生/停止  Ctrl+←→:シーク")
+        help_lbl.setWordWrap(True)
+        top.addWidget(help_lbl, 1)
         for w in (self.chk_video_only, self.chk_hidden, self.chk_auto, self.chk_mute):
             w.setFocusPolicy(Qt.NoFocus)
             top.addWidget(w)
+        btn_ui = QToolButton()
+        btn_ui.setText("⚙ 表示設定")
+        btn_ui.setToolTip("文字の大きさ・フォント・サムネイル（Ctrl+,）")
+        btn_ui.setFocusPolicy(Qt.NoFocus)
+        btn_ui.clicked.connect(self.open_ui_settings)
+        top.addWidget(btn_ui)
 
         # --- 2ペイン
         self.pane_a = FilePane(self, "a")
@@ -854,10 +996,17 @@ class MainWindow(QMainWindow):
         rv.addWidget(self.lbl_info)
 
         split = QSplitter()
+        split.setHandleWidth(8)
+        split.setChildrenCollapsible(False)
         split.addWidget(self.pane_a)
         split.addWidget(self.pane_b)
         split.addWidget(right)
         split.setSizes([480, 480, 740])
+        st_split = self.settings.value("main_splitter")
+        if st_split:
+            split.restoreState(st_split)
+        split.splitterMoved.connect(lambda *_: self.settings.setValue("main_splitter", split.saveState()))
+        self.split = split
 
         central = QWidget()
         cv = QVBoxLayout(central)
@@ -872,6 +1021,11 @@ class MainWindow(QMainWindow):
 
         QShortcut(QKeySequence("F2"), self, self.focus_rename)
         QShortcut(QKeySequence("F5"), self, self.reload_all)
+        QShortcut(QKeySequence("Ctrl+,"), self, self.open_ui_settings)
+        for seq in ("Ctrl++", "Ctrl+=", "Ctrl+;"):
+            QShortcut(QKeySequence(seq), self, lambda: self.zoom_font(1))
+        QShortcut(QKeySequence("Ctrl+-"), self, lambda: self.zoom_font(-1))
+        QShortcut(QKeySequence("Ctrl+0"), self, lambda: self.zoom_font(0))
         QShortcut(QKeySequence("Ctrl+L"), self,
                   lambda: (self.active.addr.setFocus(), self.active.addr.selectAll()))
         QShortcut(QKeySequence("Alt+Left"), self, lambda: self.active.go_back())
@@ -1061,7 +1215,7 @@ class MainWindow(QMainWindow):
         for i in range(n):
             it = QListWidgetItem(f"p.{i + 1}")
             it.setData(Qt.UserRole, i)
-            it.setSizeHint(QSize(PDF_THUMB_H + 10, PDF_THUMB_H + 30))
+            it.setSizeHint(QSize(PDF_THUMB_H + 10, PDF_THUMB_H + self.fontMetrics().height() + 14))
             self.thumbs.addItem(it)
         self.show_pdf_page(0)
         self._pdf_thumb_step(self.gen, 0)
@@ -1222,7 +1376,7 @@ class MainWindow(QMainWindow):
         self.thumbs.setIconSize(QSize(THUMB_W, int(THUMB_W * 9 / 16)))
         for i in range(THUMB_COUNT):
             it = QListWidgetItem("…")
-            it.setSizeHint(QSize(THUMB_W + 8, int(THUMB_W * 9 / 16) + 30))
+            it.setSizeHint(QSize(THUMB_W + 8, int(THUMB_W * 9 / 16) + self.fontMetrics().height() + 14))
             self.thumbs.addItem(it)
         key = str(path)
         if key in self.thumb_cache:
@@ -1256,6 +1410,51 @@ class MainWindow(QMainWindow):
         if sec is not None:
             self.player.setPosition(int(sec * 1000))
 
+
+    # ================= 表示設定 =================
+    def open_ui_settings(self):
+        dlg = UiSettingsDialog(self)
+        if dlg.exec() == QDialog.Accepted:
+            dlg.save()
+            self.apply_ui(refit=True)
+
+    def zoom_font(self, step):
+        st = ui_settings()
+        if step == 0:
+            st.setValue("ui_font_size", 0)
+            st.setValue("ui_font_family", "")
+        else:
+            cur = QApplication.instance().font().pointSizeF()
+            st.setValue("ui_font_size", max(7, min(32, round(cur) + step)))
+        self.apply_ui(refit=True)
+        self.statusBar().showMessage(f"文字の大きさ: {round(QApplication.instance().font().pointSizeF())} pt", 3000)
+
+    def apply_ui(self, refit=False):
+        """フォントとサムネイルの大きさを反映"""
+        global THUMB_W, PDF_THUMB_H
+        f = apply_ui_font()
+        px = QFontMetrics(f).height()
+        icon = max(16, int(px * 1.15))
+        for p in self.panes:
+            p.tree.setIconSize(QSize(icon, icon))
+            p.tree.header().setMinimumSectionSize(px * 3)
+        tw = THUMB_SIZES.get(str(ui_settings().value("ui_thumb_size", "中")), 160)
+        if tw != THUMB_W:
+            THUMB_W = tw
+            PDF_THUMB_H = int(tw * 9 / 16)
+            self.thumb_cache.clear()
+        self.thumbs.setIconSize(QSize(THUMB_W, int(THUMB_W * 9 / 16)))
+        self.thumbs.setFixedHeight(int(THUMB_W * 9 / 16) + px * 2 + 24)
+        for c in self.cutters:
+            c.update()
+        self.reload_all()
+        if refit:                       # 文字の大きさを変えたら列の幅も合わせ直す
+            for p in self.panes:
+                p.fit_columns()
+        # 表示中の動画のサムネイルを作り直す
+        it = self.active.current_item() if self.active else None
+        self.current = None
+        self.on_select(it)
 
     # ================= カッター連携 =================
     def open_cutter(self):
@@ -1540,6 +1739,7 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    apply_ui_font(app)
     if "--cutter" in sys.argv:            # ShiwakeFiler.exe --cutter [動画] でカッターだけ起動
         from shiwake_cutter import CutterWindow
         args = [x for x in sys.argv[1:] if x != "--cutter"]
@@ -1547,6 +1747,7 @@ def main():
         cw.show()
         sys.exit(app.exec())
     w = MainWindow()
+    w.apply_ui()
     w.show()
     for p in w.panes:
         last = w.settings.value(f"last_folder_{p.key}", "") or w.settings.value("last_folder", "")
@@ -1558,6 +1759,8 @@ def main():
         else:
             p.navigate(start if start and start.is_dir() else None, record=False)
     w.pane_a.tree.setFocus()
+    # 列の幅を保存していなければ、画面に合わせて初期設定
+    QTimer.singleShot(0, lambda: [p.fit_columns() for p in w.panes if not p._header_restored])
     sys.exit(app.exec())
 
 
