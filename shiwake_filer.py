@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ShiwakeFiler（シワケファイラー） v1.6 — 動画・画像・PSD・PDFプレビュー付き2ペインファイラー
+ShiwakeFiler（シワケファイラー） v1.7 — 動画・画像・PSD・PDFプレビュー付き2ペインファイラー
   [ペインA] [ペインB] [プレビュー]   ※アクティブなペインの選択がプレビューされる
 
   移動
@@ -1739,6 +1739,11 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    try:
+        from shiwake_cutter import install_error_dialog
+        install_error_dialog()
+    except Exception:
+        pass
     apply_ui_font(app)
     if "--cutter" in sys.argv:            # ShiwakeFiler.exe --cutter [動画] でカッターだけ起動
         from shiwake_cutter import CutterWindow

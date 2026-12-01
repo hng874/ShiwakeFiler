@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ShiwakeCutter（シワケカッター） v1.0 — 動画の範囲カット＆分割ツール
+ShiwakeCutter（シワケカッター） v1.1 — 動画の範囲カット＆分割ツール
   ・再エンコードなし（一瞬で終わり、画質も落ちない）
   ・削除範囲（I→O）を除いて1ファイルに書き出す
   ・分割点（S）／ファイル内のチャプターで複数ファイルに分ける
@@ -31,7 +31,7 @@ def _start_offset(c) -> float:
     return c.start_time / av.time_base if c.start_time else 0.0
 
 
-def probe(path: str, want_keyframes=True, cancel=lambda: False) -> dict:
+def probe(path: str, want_keyframes=False, cancel=lambda: False) -> dict:
     """{'duration', 'chapters': [(秒, タイトル)], 'keyframes': [秒...], 'has_video'}"""
     with av.open(path) as c:
         t0 = _start_offset(c)
@@ -62,11 +62,106 @@ def probe(path: str, want_keyframes=True, cancel=lambda: False) -> dict:
 
 def snap(t: float, keyframes: list) -> float:
     """t 以前で一番近いキーフレーム（再エンコードなしで切れる位置）"""
+    if keyframes is None:
+        return max(0.0, t)
+    if hasattr(keyframes, "snap"):          # KeyframeFinder（必要な所だけ調べる）
+        return keyframes.snap(t)
     if not keyframes:
         return max(0.0, t)
     # わずかに後ろ（0.1秒以内）のキーフレームは同じ位置とみなす
     i = bisect.bisect_right(keyframes, t + SNAP_TOL) - 1
     return keyframes[i] if i >= 0 else 0.0
+
+
+class KeyframeFinder:
+    """
+    キーフレームを「必要な位置の周りだけ」調べる。
+    以前はファイル全体を読んで一覧を作っていたが、大きいファイルやNAS上のファイルで
+    時間がかかり、再生も止まってしまうため、印を付けた位置の近くだけを読む方式にした。
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self.c = None
+        self.vs = None
+        self.t0 = 0.0
+        self.cache = {}
+        self.seen = set()          # 見つけたキーフレーム（タイムラインの目盛り用）
+        self.broken = False
+
+    def _open(self):
+        if self.c is None and not self.broken:
+            try:
+                self.c = av.open(self.path)
+                self.vs = next((s for s in self.c.streams.video), None)
+                self.t0 = _start_offset(self.c)
+                if self.vs is None:
+                    self.broken = True
+            except Exception:
+                self.broken = True
+        return not self.broken
+
+    def close(self):
+        if self.c is not None:
+            try:
+                self.c.close()
+            except Exception:
+                pass
+        self.c = None
+
+    def _scan(self, start, stop_after, limit=20000):
+        """start 付近のキーフレームから読み、キーフレームの時刻を順に返す（stop_after を超えたら止める）"""
+        vs, tb = self.vs, self.vs.time_base
+        self.c.seek(int((max(0.0, start) + self.t0) / tb), stream=vs, backward=True, any_frame=False)
+        for n, pkt in enumerate(self.c.demux(vs)):
+            if n > limit or pkt.pts is None:
+                if n > limit:
+                    return
+                continue
+            pt = float(pkt.pts * tb) - self.t0
+            if pkt.is_keyframe:
+                self.seen.add(round(pt, 3))
+                yield pt
+                if pt > stop_after:
+                    return
+
+    def snap(self, t: float) -> float:
+        """t 以前で一番近いキーフレーム（0.1秒以内なら後ろのものも可）"""
+        key = round(t, 3)
+        if key in self.cache:
+            return self.cache[key]
+        res = max(0.0, t)
+        if self._open():
+            target = t + SNAP_TOL
+            try:
+                for back in (0.0, 3.0, 15.0, 60.0, 300.0):
+                    last = None
+                    for k in self._scan(target - back, target):
+                        if k <= target:
+                            last = k
+                    if last is not None:
+                        res = max(0.0, last)
+                        break
+                else:
+                    res = 0.0
+            except Exception:
+                res = max(0.0, t)
+        self.cache[key] = res
+        return res
+
+    def next_after(self, t: float):
+        if not self._open():
+            return None
+        try:
+            for k in self._scan(t, t + 0.05):
+                if k > t + 0.05:
+                    return k
+        except Exception:
+            pass
+        return None
+
+    def prev_before(self, t: float):
+        return self.snap(max(0.0, t - 0.15 - SNAP_TOL)) if t > 0.1 else 0.0
 
 
 # ------------------------------------------------------------------ 計画
@@ -265,6 +360,29 @@ from PySide6.QtMultimediaWidgets import QVideoWidget
 APP_NAME = "ShiwakeCutter"
 
 
+def install_error_dialog():
+    """思わぬエラーを画面に出し、ログにも残す（exe版では黒い画面が出ないため）"""
+    import sys
+    import tempfile
+    import time as _time
+    import traceback
+    log = Path(tempfile.gettempdir()) / "ShiwakeFiler_error.log"
+
+    def hook(et, ev, tb):
+        msg = "".join(traceback.format_exception(et, ev, tb))
+        try:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"===== {_time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{msg}\n")
+        except OSError:
+            pass
+        try:
+            QMessageBox.critical(None, "エラー",
+                                 f"思わぬエラーが起きました。\n記録: {log}\n\n{msg[-1500:]}")
+        except Exception:
+            pass
+    sys.excepthook = hook
+
+
 def fmt_t(sec: float) -> str:
     sec = max(0.0, sec)
     h, rem = divmod(sec, 3600)
@@ -415,6 +533,7 @@ class CutterWindow(QMainWindow):
         self.cuts = []
         self.splits = []          # [(秒, タイトル)]
         self.pending_in = None
+        self.finder = None
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -488,7 +607,7 @@ class CutterWindow(QMainWindow):
         split.setSizes([950, 350])
 
         note = QLabel("※ 再エンコードなしで書き出すので一瞬で終わり、画質も落ちません。"
-                      "その代わり、削除の終わり・分割点は直前のキーフレーム（下の目盛り）に合わせて調整されます。"
+                      "その代わり、削除の終わり・分割点は直前のキーフレーム（印の近くに出る目盛り）に合わせて調整されます。"
                       "元のファイルはそのまま残ります。")
         note.setWordWrap(True)
         note.setStyleSheet("color:#888;")
@@ -541,7 +660,10 @@ class CutterWindow(QMainWindow):
             if QMessageBox.question(self, APP_NAME, "付けた印は消えます。別の動画を開きますか？") != QMessageBox.Yes:
                 return
         self.stop_probe()
+        if self.finder:
+            self.finder.close()
         self.src = str(path)
+        self.finder = KeyframeFinder(self.src)
         self.info = None
         self.cuts, self.splits, self.pending_in = [], [], None
         self.gen += 1
@@ -550,7 +672,7 @@ class CutterWindow(QMainWindow):
         self.lbl_file.setText(str(path))
         self.player.setSource(QUrl.fromLocalFile(self.src))
         self.player.pause()
-        self.lbl_plan.setText("キーフレームを調べています…")
+        self.lbl_plan.setText("動画を調べています…")
         w = ProbeWorker(self.gen, self.src)
         w.done.connect(self.on_probe)
         w.failed.connect(lambda g, msg: g == self.gen and self.lbl_plan.setText(f"調べられませんでした: {msg}"))
@@ -593,18 +715,15 @@ class CutterWindow(QMainWindow):
         self.player.setPosition(int(max(0.0, min(d, self.pos() + sec)) * 1000))
 
     def jump_key(self, direction):
-        kf = (self.info or {}).get("keyframes") or []
-        if not kf:
+        if not self.finder:
             return
         t = self.pos()
-        if direction > 0:
-            nxt = [k for k in kf if k > t + 0.05]
-            target = nxt[0] if nxt else kf[-1]
-        else:
-            prv = [k for k in kf if k < t - 0.05]
-            target = prv[-1] if prv else kf[0]
+        target = self.finder.next_after(t) if direction > 0 else self.finder.prev_before(t)
+        if target is None:
+            return
         self.player.pause()
         self.player.setPosition(int(target * 1000))
+        self.refresh()
 
     def on_position(self, ms):
         self.timeline.pos = ms / 1000.0
@@ -675,18 +794,17 @@ class CutterWindow(QMainWindow):
     def current_plan(self):
         if not self.info:
             return []
-        kf = self.info["keyframes"]
         splits = [t for t, _ in self.splits if t > 0.1]
-        return plan(self.duration(), self.cuts, splits, kf)
+        return plan(self.duration(), self.cuts, splits, self.finder)
 
     def refresh(self):
         d = self.duration()
-        kf = (self.info or {}).get("keyframes") or []
+        kf = self.finder if (self.info and self.finder) else None
         self.splits.sort()
         self.timeline.duration = d
         self.timeline.cuts = list(self.cuts)
         self.timeline.pending_in = self.pending_in
-        self.timeline.keyframes = kf
+        self.timeline.keyframes = sorted(kf.seen) if kf else []
         real_splits = [snap(t, kf) for t, _ in self.splits if t > 0.1]
         self.timeline.splits = [(t, f"{i + 2}") for i, t in enumerate(sorted(real_splits))]
         self.timeline.update()
@@ -745,7 +863,7 @@ class CutterWindow(QMainWindow):
         parts = self.current_plan()
         if not parts:
             return
-        kf = self.info["keyframes"]
+        kf = self.finder
         titles = {}
         for t, title in self.splits:
             if title:
@@ -797,6 +915,8 @@ class CutterWindow(QMainWindow):
             e.ignore()
             return
         self.stop_probe()
+        if self.finder:
+            self.finder.close()
         self.player.stop()
         self.player.setSource(QUrl())
         super().closeEvent(e)
@@ -805,6 +925,7 @@ class CutterWindow(QMainWindow):
 def main():
     import sys
     app = QApplication(sys.argv)
+    install_error_dialog()
     # ShiwakeFiler と同じ表示設定（文字の大きさ・フォント）を使う
     from PySide6.QtCore import QSettings
     st = QSettings("ShiwakeFiler", "ShiwakeFiler")
